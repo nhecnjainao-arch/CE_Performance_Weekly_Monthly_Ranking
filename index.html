@@ -1,0 +1,328 @@
+import openpyxl, math, os, shutil
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.formatting.rule import ColorScaleRule
+from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.chart import BarChart, Reference
+from openpyxl.utils import get_column_letter
+
+src = "/mnt/data/RAW DATA PREVIEW (8).xlsx"
+out = "/mnt/data/CE_Performance_Weekly_Monthly_Ranking.xlsx"
+
+# Read source
+src_wb = load_workbook(src, data_only=True)
+src_ws = src_wb["Export"]
+rows = list(src_ws.values)
+headers = list(rows[0])
+data_rows = [list(r) for r in rows[1:] if r[0] not in (None, "Total")]
+
+# Create workbook
+wb = Workbook()
+ws = wb.active
+ws.title = "Dashboard"
+
+# Theme
+navy = "17365D"
+blue = "5B9BD5"
+light_blue = "D9EAF7"
+green = "70AD47"
+light_green = "E2F0D9"
+orange = "ED7D31"
+light_orange = "FCE4D6"
+red = "C00000"
+light_red = "F4CCCC"
+gray = "D9E1F2"
+dark = "404040"
+white = "FFFFFF"
+
+thin = Side(style="thin", color="D9D9D9")
+border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+def style_header(ws, row, start_col, end_col, fill=navy):
+    for c in range(start_col, end_col+1):
+        cell = ws.cell(row, c)
+        cell.fill = PatternFill("solid", fgColor=fill)
+        cell.font = Font(color=white, bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = border
+
+# Settings
+cfg = wb.create_sheet("Settings")
+cfg.append(["Performance Metric", "Weight", "Direction", "Purpose"])
+settings = [
+    ["7 Day SLM Revisit %", 0.20, "LOW", "Lower revisit percentage is better"],
+    ["CCPDW", 0.15, "LOW", "Lower CCPDW is better"],
+    ["Retrip %", 0.20, "LOW", "Lower retrip percentage is better"],
+    ["Response SLA %", 0.15, "HIGH", "Higher SLA compliance is better"],
+    ["Utilization %", 0.15, "HIGH", "Higher utilization is better"],
+    ["Call Fundamentals %", 0.15, "HIGH", "Higher call fundamentals compliance is better"],
+]
+for r in settings:
+    cfg.append(r)
+cfg["A9"] = "Ranking method"
+cfg["B9"] = "Percentile ranking within each period"
+cfg["A10"] = "Important"
+cfg["B10"] = "The uploaded file is a snapshot and contains no date/week/month field. Weekly and monthly tracking sheets are therefore prepared for ongoing data entry."
+cfg["A12"] = "How to use"
+cfg["B12"] = "1) Add one row per CE per week in Weekly Tracker. 2) Add one row per CE per month in Monthly Tracker. 3) Enter the six performance metrics. 4) Scores and rankings calculate automatically."
+style_header(cfg, 1, 1, 4)
+for row in cfg.iter_rows(min_row=2, max_row=12, min_col=1, max_col=4):
+    for cell in row:
+        cell.border = border
+        cell.alignment = Alignment(vertical="top", wrap_text=True)
+cfg.column_dimensions["A"].width = 28
+cfg.column_dimensions["B"].width = 60
+cfg.column_dimensions["C"].width = 14
+cfg.column_dimensions["D"].width = 42
+for r in range(2,8):
+    cfg.cell(r,2).number_format = "0%"
+
+# Raw Data
+raw = wb.create_sheet("Raw Data")
+raw.append(headers)
+for r in data_rows:
+    raw.append(r)
+style_header(raw, 1, 1, len(headers))
+raw.freeze_panes = "A2"
+for row in raw.iter_rows():
+    for cell in row:
+        cell.border = border
+        cell.alignment = Alignment(vertical="center")
+for c in range(1, len(headers)+1):
+    raw.column_dimensions[get_column_letter(c)].width = max(14, min(26, max(len(str(raw.cell(r,c).value or "")) for r in range(1, raw.max_row+1))+2))
+for c in [3,5,6,7,8]:
+    for r in range(2, raw.max_row+1):
+        raw.cell(r,c).number_format = "0.0%"
+raw.auto_filter.ref = raw.dimensions
+
+# Helper function for tracker
+metric_headers = [
+    "CE Code","CE Name","Period","Period Start",
+    "7 Day SLM Revisit %","CCPDW","Retrip %","Response SLA %",
+    "Utilization %","Call Fundamentals %","Closed SRs","Response Opp",
+    "SLM Score","CCPDW Score","Retrip Score","SLA Score","Utilization Score","Fundamentals Score",
+    "Overall Score","Rank","Performance Band"
+]
+
+def create_tracker(name, period_label, start_date_note):
+    sh = wb.create_sheet(name)
+    sh.append(metric_headers)
+    # Put imported snapshot as first period for immediate ranking
+    for i, r in enumerate(data_rows, start=2):
+        sh.cell(i,1,r[0])
+        sh.cell(i,2,r[1])
+        sh.cell(i,3,"Current Snapshot")
+        sh.cell(i,4,None)
+        # six metrics
+        for dest, srcidx in zip(range(5,11), [2,3,4,5,6,7]):
+            sh.cell(i,dest,r[srcidx])
+        sh.cell(i,11,r[8])
+        sh.cell(i,12,r[9])
+    # Add blank rows for future periods
+    blank_start = 2 + len(data_rows)
+    for i in range(blank_start, blank_start+500):
+        pass
+
+    # formulas for all 502 rows
+    end = blank_start + 499
+    for i in range(2, end+1):
+        # Percentile score formula. Missing values return blank.
+        # COUNTIF over the metric column in the same period; ranks are within the same Period.
+        # Score normalized 0-100.
+        # Low-better: (rank_low-1)/(n-1) where rank 1 is best.
+        # High-better: (n-rank_high)/(n-1) where rank 1 is best.
+        # To avoid errors with one employee, return 100.
+        formulas = {
+            13: f'=IF(E{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$E$2:$E${end},"<>")<=1,100,100*(RANK.EQ(E{i},FILTER($E$2:$E${end},($C$2:$C${end}=C{i})*($E$2:$E${end}<>"")),1)-1)/(COUNTIFS($C$2:$C${end},$C{i},$E$2:$E${end},"<>")-1)))',
+            14: f'=IF(F{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$F$2:$F${end},"<>")<=1,100,100*(RANK.EQ(F{i},FILTER($F$2:$F${end},($C$2:$C${end}=C{i})*($F$2:$F${end}<>"")),1)-1)/(COUNTIFS($C$2:$C${end},$C{i},$F$2:$F${end},"<>")-1)))',
+            15: f'=IF(G{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$G$2:$G${end},"<>")<=1,100,100*(RANK.EQ(G{i},FILTER($G$2:$G${end},($C$2:$C${end}=C{i})*($G$2:$G${end}<>"")),1)-1)/(COUNTIFS($C$2:$C${end},$C{i},$G$2:$G${end},"<>")-1)))',
+            16: f'=IF(H{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$H$2:$H${end},"<>")<=1,100,100*(RANK.EQ(H{i},FILTER($H$2:$H${end},($C$2:$C${end}=C{i})*($H$2:$H${end}<>"")),0)-1)/(COUNTIFS($C$2:$C${end},$C{i},$H$2:$H${end},"<>")-1)))',
+            17: f'=IF(I{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$I$2:$I${end},"<>")<=1,100,100*(RANK.EQ(I{i},FILTER($I$2:$I${end},($C$2:$C${end}=C{i})*($I$2:$I${end}<>"")),0)-1)/(COUNTIFS($C$2:$C${end},$C{i},$I$2:$I${end},"<>")-1)))',
+            18: f'=IF(J{i}="","",IF(COUNTIFS($C$2:$C${end},$C{i},$J$2:$J${end},"<>")<=1,100,100*(RANK.EQ(J{i},FILTER($J$2:$J${end},($C$2:$C${end}=C{i})*($J$2:$J${end}<>"")),0)-1)/(COUNTIFS($C$2:$C${end},$C{i},$J$2:$J${end},"<>")-1)))',
+        }
+        for col, formula in formulas.items():
+            sh.cell(i,col,formula)
+        sh.cell(i,19, f'=IF(COUNT(M{i}:R{i})=0,"",SUMPRODUCT(M{i}:R{i},Settings!$B$2:$B$7)/SUMPRODUCT(--(M{i}:R{i}<>""),Settings!$B$2:$B$7))')
+        sh.cell(i,20, f'=IF(S{i}="","",RANK.EQ(S{i},FILTER($S$2:$S${end},($C$2:$C${end}=C{i})*($S$2:$S${end}<>"")),0))')
+        sh.cell(i,21, f'=IF(S{i}="","",IF(S{i}>=85,"Outstanding",IF(S{i}>=70,"Strong",IF(S{i}>=55,"Developing","Needs Improvement"))))')
+
+    style_header(sh,1,1,len(metric_headers))
+    sh.freeze_panes="A2"
+    widths=[14,28,18,14,18,12,14,16,15,20,12,13,12,13,13,12,16,18,14,8,20]
+    for c,w in enumerate(widths,1):
+        sh.column_dimensions[get_column_letter(c)].width=w
+    for row in sh.iter_rows(min_row=2, max_row=end, min_col=1, max_col=len(metric_headers)):
+        for cell in row:
+            cell.border=border
+            cell.alignment=Alignment(vertical="center")
+    for c in [5,7,8,9,10]:
+        for r in range(2,end+1):
+            sh.cell(r,c).number_format="0.0%"
+    for c in range(13,20):
+        for r in range(2,end+1):
+            sh.cell(r,c).number_format="0.0"
+    # Date formatting
+    for r in range(2,end+1):
+        sh.cell(r,4).number_format="dd-mmm-yyyy"
+    # Conditional formatting
+    sh.conditional_formatting.add(f"S2:S{end}", ColorScaleRule(start_type='num', start_value=0, start_color='F4CCCC',
+                                                               mid_type='num', mid_value=70, mid_color='FFF2CC',
+                                                               end_type='num', end_value=100, end_color='D9EAD3'))
+    sh.auto_filter.ref=f"A1:U{end}"
+    return sh
+
+weekly = create_tracker("Weekly Tracker","Week","Enter the week-start date")
+monthly = create_tracker("Monthly Tracker","Month","Enter the first day of the month")
+
+# Current Ranking based on the imported snapshot
+rank = wb.create_sheet("Current Ranking")
+rank_headers = ["Rank","CE Code","CE Name","Overall Score","Performance Band","SLM Revisit %","CCPDW","Retrip %","Response SLA %","Utilization %","Fundamentals %","Closed SRs"]
+rank.append(rank_headers)
+style_header(rank,1,1,len(rank_headers))
+n=len(data_rows)
+
+# Compute current snapshot scores in Python so the workbook opens with a populated ranking
+records=[]
+metric_indices=[2,3,4,5,6,7]
+directions=["low","low","low","high","high","high"]
+for idx,r in enumerate(data_rows):
+    rec={"code":r[0],"name":r[1],"vals":[r[i] for i in metric_indices],"closed":r[8]}
+    records.append(rec)
+
+scores_by_metric=[]
+for mi,direction in zip(range(6),directions):
+    vals=[x["vals"][mi] for x in records if isinstance(x["vals"][mi],(int,float))]
+    sorted_vals=sorted(vals, reverse=(direction=="high"))
+    # percentile by rank with average ties
+    metric_score={}
+    for x in records:
+        v=x["vals"][mi]
+        if not isinstance(v,(int,float)):
+            metric_score[x["code"]]=None
+            continue
+        # rank best = 1, average rank for ties
+        if direction=="high":
+            better=sum(1 for z in vals if z>v)
+        else:
+            better=sum(1 for z in vals if z<v)
+        ties=sum(1 for z in vals if z==v)
+        avg_rank=better+(ties+1)/2
+        metric_score[x["code"]]=100 if len(vals)<=1 else 100*(len(vals)-avg_rank)/(len(vals)-1)
+    scores_by_metric.append(metric_score)
+
+for rec in records:
+    ms=[scores_by_metric[i][rec["code"]] for i in range(6)]
+    valid=[(s,w) for s,w in zip(ms,[.2,.15,.2,.15,.15,.15]) if s is not None]
+    overall=sum(s*w for s,w in valid)/sum(w for s,w in valid) if valid else None
+    rec["score"]=overall
+    rec["metric_scores"]=ms
+records.sort(key=lambda x:(-x["score"] if x["score"] is not None else 999))
+for rank_no,rec in enumerate(records,1):
+    band="Outstanding" if rec["score"]>=85 else "Strong" if rec["score"]>=70 else "Developing" if rec["score"]>=55 else "Needs Improvement"
+    vals=rec["vals"]
+    rank.append([rank_no,rec["code"],rec["name"],rec["score"],band]+vals+[rec["closed"]])
+for row in rank.iter_rows(min_row=2, max_row=rank.max_row):
+    for cell in row:
+        cell.border=border
+        cell.alignment=Alignment(vertical="center")
+    row[3].number_format="0.0"
+    for c in [5,6,8,9,10]:
+        row[c].number_format="0.0%"
+rank.freeze_panes="A2"
+rank.auto_filter.ref=rank.dimensions
+for c,w in enumerate([8,14,30,14,20,15,12,12,16,15,17,12],1):
+    rank.column_dimensions[get_column_letter(c)].width=w
+rank.conditional_formatting.add(f"D2:D{rank.max_row}", ColorScaleRule(start_type='min', start_color='F4CCCC',
+                                                                      mid_type='percentile', mid_value=50, mid_color='FFF2CC',
+                                                                      end_type='max', end_color='D9EAD3'))
+
+# Dashboard
+ws["A1"]="CUSTOMER ENGINEER PERFORMANCE TRACKER"
+ws["A2"]="Weekly & Monthly monitoring with employee ranking"
+ws["A1"].font=Font(size=20,bold=True,color=white)
+ws["A2"].font=Font(size=11,color=white)
+for row in [1,2]:
+    for c in range(1,8):
+        ws.cell(row,c).fill=PatternFill("solid",fgColor=navy)
+ws.merge_cells("A1:G1")
+ws.merge_cells("A2:G2")
+
+ws["A4"]="Current Snapshot"
+ws["A4"].font=Font(size=14,bold=True,color=navy)
+kpis=[("A6","Employees",len(data_rows)),("C6","Average Score",sum(r["score"] for r in records)/len(records)),
+      ("E6","Top Performer",records[0]["name"] if records else "")]
+for cell,label,value in kpis:
+    c=ws[cell]; c.value=label; c.font=Font(bold=True,color=dark); c.fill=PatternFill("solid",fgColor=light_blue); c.border=border
+    v=ws.cell(c.row+1,c.column); v.value=value; v.font=Font(size=14,bold=True,color=navy); v.border=border
+    if label=="Average Score": v.number_format="0.0"
+
+ws["A10"]="Top 10 Current Ranking"
+ws["A10"].font=Font(size=13,bold=True,color=navy)
+for c,h in enumerate(["Rank","CE Name","Score","Band"],1):
+    ws.cell(11,c,h)
+style_header(ws,11,1,4)
+for i,rec in enumerate(records[:10],12):
+    band="Outstanding" if rec["score"]>=85 else "Strong" if rec["score"]>=70 else "Developing" if rec["score"]>=55 else "Needs Improvement"
+    ws.cell(i,1,i-11); ws.cell(i,2,rec["name"]); ws.cell(i,3,rec["score"]); ws.cell(i,4,band)
+    ws.cell(i,3).number_format="0.0"
+    for c in range(1,5):
+        ws.cell(i,c).border=border
+
+# Chart
+chart=BarChart()
+chart.title="Top 10 Performance Scores"
+chart.y_axis.title="Score"
+chart.x_axis.title="CE"
+data=Reference(ws,min_col=3,min_row=11,max_row=21)
+cats=Reference(ws,min_col=2,min_row=12,max_row=21)
+chart.add_data(data,titles_from_data=True)
+chart.set_categories(cats)
+chart.height=8
+chart.width=15
+ws.add_chart(chart,"F10")
+
+ws["A24"]="Performance Bands"
+ws["A24"].font=Font(size=13,bold=True,color=navy)
+bands={"Outstanding":0,"Strong":0,"Developing":0,"Needs Improvement":0}
+for rec in records:
+    b="Outstanding" if rec["score"]>=85 else "Strong" if rec["score"]>=70 else "Developing" if rec["score"]>=55 else "Needs Improvement"
+    bands[b]+=1
+for i,(b,count) in enumerate(bands.items(),25):
+    ws.cell(i,1,b); ws.cell(i,2,count)
+    ws.cell(i,1).border=border; ws.cell(i,2).border=border
+
+ws["D24"]="Tracking Structure"
+ws["D24"].font=Font(size=13,bold=True,color=navy)
+ws["D25"]="Weekly Tracker"
+ws["D26"]="Monthly Tracker"
+ws["D27"]="Current Ranking"
+ws["D28"]="Settings / Weights"
+for r in range(25,29):
+    ws.cell(r,4).border=border
+    ws.cell(r,5).border=border
+ws["E25"]="Enter one row per CE per week"
+ws["E26"]="Enter one row per CE per month"
+ws["E27"]="Automatic ranking of current snapshot"
+ws["E28"]="Change weights here if company targets change"
+
+for col,width in {"A":22,"B":32,"C":16,"D":24,"E":34,"F":14,"G":14}.items():
+    ws.column_dimensions[col].width=width
+
+# Add tables
+for sh_name, ref in [("Raw Data", f"A1:J{1+len(data_rows)}"), ("Current Ranking", f"A1:L{rank.max_row}")]:
+    sh=wb[sh_name]
+    tab=Table(displayName=sh_name.replace(" ","")[:20], ref=ref)
+    tab.tableStyleInfo=TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False)
+    sh.add_table(tab)
+
+# Workbook properties
+wb.calculation.fullCalcOnLoad = True
+wb.calculation.forceFullCalc = True
+wb.calculation.calcMode = "auto"
+
+wb.save(out)
+print(out)
+print("Employees:", len(data_rows))
+print("Top 5:")
+for r in records[:5]:
+    print(r["name"], round(r["score"],2))
